@@ -25,6 +25,7 @@ export enum QuestionType {
   RATING = 'rating', //star rating question
   CHECKBOX = 'checkbox', //checkbox question
   FILE = 'file', // file upload; answer is URL from assessment file upload
+  DATE = 'date', // date picker; answer is { date: 'YYYY-MM-DD' | 'YYYY-MM' | 'YYYY' } per params.dateFormat, manually reviewed
 }
 
 export enum QuestionLevel {
@@ -86,6 +87,8 @@ export interface QuestionParams {
    * Omit to use the server-configured limit (ASSESSMENT_FILE_MAX_SIZE_MB env var).
    */
   maxFileSizeMb?: number;
+  /** For `date` questions only: display format — DD/MM/YYYY, MM/YYYY or YYYY. */
+  dateFormat?: string;
 }
 
 

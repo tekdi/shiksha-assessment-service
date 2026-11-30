@@ -17,7 +17,8 @@ import { v4 as uuidv4 } from 'uuid';
 import {
   FILE_UPLOAD_CONFIG,
   isAllowedMimeForExtension,
-  MP4_ALTERNATIVE_MIME,
+  EXTENSION_ALTERNATIVE_MIMES,
+  EXTENSION_TO_MIME,
 } from '@/common/config/file-upload.config';
 
 export interface FileUploadResult {
@@ -99,7 +100,7 @@ export class FileUploadService {
       const extNoDot = ext.startsWith('.') ? ext.slice(1) : ext;
       if (!isAllowedMimeForExtension(extNoDot, file.mimetype)) {
         throw new BadRequestException(
-          `Invalid MIME type. Allowed: ${FILE_UPLOAD_CONFIG.allowedMimeTypes.join(', ')} (MP4 may be sent as application/octet-stream)`,
+          `Invalid MIME type. Allowed: ${FILE_UPLOAD_CONFIG.allowedMimeTypes.join(', ')} (MP4/XLS/XLSX may be sent as application/octet-stream; CSV may be sent as application/vnd.ms-excel or text/plain)`,
         );
       }
 
@@ -118,8 +119,11 @@ export class FileUploadService {
       } else {
         throw new InternalServerErrorException('Upload failed: file data unavailable');
       }
-      const contentType =
-        ext === '.mp4' && file.mimetype === MP4_ALTERNATIVE_MIME ? 'video/mp4' : file.mimetype;
+      // Store the canonical MIME when the client sent a known alias (e.g. CSV as
+      // application/vnd.ms-excel, MP4/XLSX as application/octet-stream).
+      const contentType = (EXTENSION_ALTERNATIVE_MIMES[extNoDot] ?? []).includes(file.mimetype)
+        ? EXTENSION_TO_MIME[extNoDot]
+        : file.mimetype;
 
       try {
         await this.s3Client.send(
