@@ -42,6 +42,9 @@ export const FILE_UPLOAD_CONFIG = {
     'application/pdf',
     'application/msword',
     'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'application/vnd.ms-excel',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'text/csv',
     'image/jpeg',
     'image/png',
     'image/gif',
@@ -54,6 +57,9 @@ export const FILE_UPLOAD_CONFIG = {
     '.pdf',
     '.doc',
     '.docx',
+    '.xls',
+    '.xlsx',
+    '.csv',
     '.jpg',
     '.jpeg',
     '.png',
@@ -68,6 +74,9 @@ export const EXTENSION_TO_MIME: Readonly<Record<string, string>> = {
   pdf: 'application/pdf',
   doc: 'application/msword',
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  csv: 'text/csv',
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
   png: 'image/png',
@@ -79,10 +88,38 @@ export const EXTENSION_TO_MIME: Readonly<Record<string, string>> = {
 /** Some clients send generic binary MIME for MP4; still safe if extension is .mp4 */
 export const MP4_ALTERNATIVE_MIME = 'application/octet-stream' as const;
 
+/**
+ * MIME types browsers/OSes commonly report for an extension besides its primary MIME.
+ * - CSV: Windows with Excel installed reports `application/vnd.ms-excel`; others send
+ *   `text/plain`, `application/csv`, `text/x-csv` or a generic binary type.
+ * - XLS/XLSX: some clients (mobile, older browsers) send a generic binary type.
+ * Only accepted when the file's extension matches, so e.g. a `.pdf` sent as text/plain is still rejected.
+ */
+export const EXTENSION_ALTERNATIVE_MIMES: Readonly<Record<string, readonly string[]>> = {
+  mp4: [MP4_ALTERNATIVE_MIME],
+  csv: [
+    'application/vnd.ms-excel',
+    'text/plain',
+    'application/csv',
+    'text/x-csv',
+    'text/comma-separated-values',
+    MP4_ALTERNATIVE_MIME,
+  ],
+  xls: [MP4_ALTERNATIVE_MIME],
+  xlsx: ['application/zip', MP4_ALTERNATIVE_MIME],
+};
+
+/** True when `mimetype` is the primary or a known alternative MIME for this extension. */
+export function isMimeValidForExtension(extNoDot: string, mimetype: string): boolean {
+  const ext = normalizeFileExtension(extNoDot);
+  if (EXTENSION_TO_MIME[ext] === mimetype) return true;
+  return (EXTENSION_ALTERNATIVE_MIMES[ext] ?? []).includes(mimetype);
+}
+
 export function isAllowedMimeForExtension(extNoDot: string, mimetype: string): boolean {
   const ext = normalizeFileExtension(extNoDot);
-  if (ext === 'mp4') {
-    return mimetype === EXTENSION_TO_MIME.mp4 || mimetype === MP4_ALTERNATIVE_MIME;
+  if (EXTENSION_ALTERNATIVE_MIMES[ext]) {
+    return isMimeValidForExtension(ext, mimetype);
   }
   return (FILE_UPLOAD_CONFIG.allowedMimeTypes as readonly string[]).includes(mimetype);
 }
@@ -120,7 +157,6 @@ export function createAssessmentUploadFileFilter(
     .filter((x) => x.length > 0);
   const useSubset = normalized.length > 0;
   const extSet = useSubset ? new Set(normalized) : new Set(SERVER_ALLOWED_FILE_EXTENSIONS);
-  const fullMimeSet = new Set(FILE_UPLOAD_CONFIG.allowedMimeTypes as readonly string[]);
 
   return (_req: any, file: Express.Multer.File, cb: (err: Error | null, acceptFile: boolean) => void): void => {
     const ext = file.originalname.toLowerCase().split('.').pop();
@@ -131,14 +167,12 @@ export function createAssessmentUploadFileFilter(
     }
     const expectedMime = EXTENSION_TO_MIME[ext];
     if (useSubset && expectedMime) {
-      const ok =
-        file.mimetype === expectedMime ||
-        (ext === 'mp4' && file.mimetype === MP4_ALTERNATIVE_MIME);
+      const ok = isMimeValidForExtension(ext, file.mimetype);
       if (!ok) {
         cb(new Error(`Invalid MIME type for .${ext}. Expected ${expectedMime}.`), false);
         return;
       }
-    } else if (!fullMimeSet.has(file.mimetype) && !isAllowedMimeForExtension(ext, file.mimetype)) {
+    } else if (!isAllowedMimeForExtension(ext, file.mimetype)) {
       cb(
         new Error(`Invalid MIME type. Allowed: ${FILE_UPLOAD_CONFIG.allowedMimeTypes.join(', ')}`),
         false,

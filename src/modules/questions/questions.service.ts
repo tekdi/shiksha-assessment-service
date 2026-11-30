@@ -12,6 +12,7 @@ import { UpdateQuestionDto } from './dto/update-question.dto';
 import { QueryQuestionDto } from './dto/query-question.dto';
 import { CreateQuestionAssociationDto } from './dto/create-question-association.dto';
 import { AuthContext } from '@/common/interfaces/auth.interface';
+import { DATE_QUESTION_FORMATS } from '@/common/utils/date-only.util';
 import { TestsService } from '../tests/tests.service';
 import { DataSource } from 'typeorm';
 import { TestQuestion } from '../tests/entities/test-question.entity';
@@ -143,6 +144,7 @@ export class QuestionsService {
     this.assertFileQuestionGradingAllowed(createQuestionDto);
 
     this.validateFileQuestionAllowedExtensions(createQuestionDto.type, createQuestionDto.params);
+    this.validateDateQuestionParams(createQuestionDto.type, createQuestionDto.params);
 
     // Skip strict option validation only for feedback / reflection (not assessment — MCQ etc. still validated)
     const shouldSkipAnswerValidation = isFormStyleTestGrading(createQuestionDto.gradingType);
@@ -207,7 +209,7 @@ export class QuestionsService {
         const isTestObjective = await this.testsService.checkIfTestIsObjective(testId, authContext);
 
         let isObjective = false;
-        if(isTestObjective && savedQuestion.type !== QuestionType.SUBJECTIVE && savedQuestion.type !== QuestionType.ESSAY && savedQuestion.type !== QuestionType.FILE) {
+        if(isTestObjective && savedQuestion.type !== QuestionType.SUBJECTIVE && savedQuestion.type !== QuestionType.ESSAY && savedQuestion.type !== QuestionType.FILE && savedQuestion.type !== QuestionType.DATE) {
           isObjective = true;
         }
 
@@ -484,6 +486,7 @@ export class QuestionsService {
     const effectiveParams =
       updateQuestionDto.params !== undefined ? updateQuestionDto.params : question.params;
     this.validateFileQuestionAllowedExtensions(effectiveType, effectiveParams);
+    this.validateDateQuestionParams(effectiveType, effectiveParams);
 
     const shouldSkipAnswerValidation = isFormStyleTestGrading(mergedDto.gradingType);
     
@@ -895,6 +898,26 @@ export class QuestionsService {
       if (!Number.isInteger(sizeMb) || sizeMb < 1) {
         throw new BadRequestException('params.maxFileSizeMb must be a positive integer (minimum 1 MB).');
       }
+    }
+  }
+
+  /**
+   * Validates params.dateFormat for `date` questions (and rejects it on other types).
+   * Runs for all grading types, like the file-extension check.
+   */
+  private validateDateQuestionParams(
+    type: QuestionType,
+    params?: { dateFormat?: string | null } | null,
+  ): void {
+    const dateFormat = params?.dateFormat;
+    if (dateFormat === undefined || dateFormat === null || dateFormat === '') return;
+    if (type !== QuestionType.DATE) {
+      throw new BadRequestException('params.dateFormat is only valid for question type "date".');
+    }
+    if (!DATE_QUESTION_FORMATS[dateFormat]) {
+      throw new BadRequestException(
+        `params.dateFormat must be one of: ${Object.keys(DATE_QUESTION_FORMATS).join(', ')}.`,
+      );
     }
   }
 

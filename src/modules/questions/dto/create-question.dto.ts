@@ -1,8 +1,9 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsString, IsOptional, IsEnum, IsBoolean, IsNumber, IsInt, IsUUID, IsArray, ValidateNested, IsObject, IsUrl, IsNotEmpty, Min, ArrayMaxSize, Matches, ArrayMinSize } from 'class-validator';
+import { IsString, IsOptional, IsEnum, IsBoolean, IsNumber, IsInt, IsUUID, IsArray, ValidateNested, IsObject, IsUrl, IsNotEmpty, Min, ArrayMaxSize, Matches, ArrayMinSize, IsIn } from 'class-validator';
 import { Type } from 'class-transformer';
 import { QuestionType, QuestionLevel, QuestionStatus } from '../entities/question.entity';
 import { GradingType } from '../../tests/entities/test.entity';
+import { DATE_QUESTION_FORMAT_VALUES } from '@/common/utils/date-only.util';
 
 export class QuestionMediaDto {
   @ApiPropertyOptional()
@@ -99,7 +100,7 @@ export class QuestionParamsDto {
 
   @ApiPropertyOptional({
     description:
-      'For type `file` only: allowed file extensions without dot (e.g. pdf, jpg, png, mp4). Omit to allow all server-supported types.',
+      'For type `file` only: allowed file extensions without dot (e.g. pdf, docx, xlsx, csv, jpg, png, mp4). Omit to allow all server-supported types.',
     example: ['pdf', 'mp4'],
     type: [String],
   })
@@ -119,6 +120,18 @@ export class QuestionParamsDto {
   @IsInt()
   @Min(1)
   maxFileSizeMb?: number;
+
+  @ApiPropertyOptional({
+    description:
+      'For type `date` only: display format. It also sets what the learner picks — a full date (DD/MM/YYYY), month + year (MM/YYYY) or year only (YYYY). Defaults to DD/MM/YYYY. Answers are stored as YYYY-MM-DD, YYYY-MM or YYYY to match.',
+    enum: DATE_QUESTION_FORMAT_VALUES,
+    example: 'DD/MM/YYYY',
+  })
+  @IsOptional()
+  @IsIn(DATE_QUESTION_FORMAT_VALUES, {
+    message: `dateFormat must be one of: ${DATE_QUESTION_FORMAT_VALUES.join(', ')}`,
+  })
+  dateFormat?: string;
 }
 
 export class CreateQuestionOptionDto {

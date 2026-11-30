@@ -43,6 +43,7 @@ import { ResumeAttemptDto } from "./dto/resume-attempt.dto";
 import { TestSection } from "../tests/entities/test-section.entity";
 import { SectionStatus } from "../tests/dto/create-section.dto";
 import { QuestionStatus } from "../questions/entities/question.entity";
+import { getDateGranularity, isValidDateAnswer } from "@/common/utils/date-only.util";
 
 @Injectable()
 export class AttemptsService {
@@ -703,6 +704,12 @@ export class AttemptsService {
           return [{ file: answerData.file }];
         }
         break;
+
+      case QuestionType.DATE:
+        if (answerData.date) {
+          return [{ date: answerData.date }];
+        }
+        break;
     }
 
     return null;
@@ -1213,6 +1220,15 @@ export class AttemptsService {
               'Answer field "file" is only allowed for questions of type "file".'
             );
           }
+        }
+
+        if (
+          rawAns &&
+          typeof rawAns === "object" &&
+          rawAns.date != null &&
+          String(rawAns.date).trim() !== ""
+        ) {
+          this.assertValidDateAnswer(rawAns.date, question);
         }
 
         const options = optionsMap.get(answerDto.questionId) || [];
@@ -2258,6 +2274,8 @@ export class AttemptsService {
         break;
 
       case QuestionType.FILE:
+      case QuestionType.DATE:
+        // Manually reviewed (tests containing these are never objective)
         score = 0;
         break;
 
@@ -2268,6 +2286,26 @@ export class AttemptsService {
     // Ensure the score is always a valid number
     const numericScore = Number(score);
     return isNaN(numericScore) ? 0 : numericScore;
+  }
+
+  /**
+   * Validates `answer.date`: only allowed on `date` questions, and must match the question's
+   * format granularity (YYYY-MM-DD / YYYY-MM / YYYY) and be a real date.
+   */
+  private assertValidDateAnswer(date: string, question: Question): void {
+    if (question.type !== QuestionType.DATE) {
+      throw new BadRequestException(
+        'Answer field "date" is only allowed for questions of type "date".'
+      );
+    }
+    const granularity = getDateGranularity(question.params?.dateFormat);
+    if (!isValidDateAnswer(date, granularity)) {
+      const expected =
+        granularity === "day" ? "YYYY-MM-DD" : granularity === "month" ? "YYYY-MM" : "YYYY";
+      throw new BadRequestException(
+        `answer.date must be a valid date in ${expected} format for this question.`
+      );
+    }
   }
 
   /**
@@ -2908,6 +2946,11 @@ export class AttemptsService {
         parsedAnswer.file
       ) {
         transformedUserAnswer = { file: parsedAnswer.file };
+      } else if (
+        question.type === QuestionType.DATE &&
+        parsedAnswer.date
+      ) {
+        transformedUserAnswer = { date: parsedAnswer.date };
       } else if (
         question.type === QuestionType.FILL_BLANK &&
         (parsedAnswer.blanks || parsedAnswer.selectedOptionIds)
