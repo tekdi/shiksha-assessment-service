@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsString, IsOptional, IsEnum, IsBoolean, IsNumber, IsUUID, IsDateString, IsNotEmpty, Validate } from 'class-validator';
+import { IsString, IsOptional, IsEnum, IsBoolean, IsNumber, IsUUID, IsDateString, IsNotEmpty, Validate, Min, Max } from 'class-validator';
 import { TestType, TestStatus, GradingType, AttemptsGradeMethod } from '../entities/test.entity';
 import { ValidateDatetimeConstraints } from '@/common/utils/helper.util';
 
@@ -67,6 +67,17 @@ export class CreateTestDto {
   @IsOptional()
   @IsNumber()
   passingMarks?: number;
+
+  @ApiPropertyOptional({
+    description:
+      'Pass mark as a percentage (0-100) of the total marks of the questions in an attempt. When set it is used instead of passingMarks. Send null to go back to passingMarks.',
+    nullable: true,
+  })
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(100)
+  passingPercentage?: number | null;
 
   @ApiPropertyOptional()
   @IsOptional()

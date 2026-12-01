@@ -44,6 +44,7 @@ import { TestSection } from "../tests/entities/test-section.entity";
 import { SectionStatus } from "../tests/dto/create-section.dto";
 import { QuestionStatus } from "../questions/entities/question.entity";
 import { isRetakeUntilPassEnabled } from "@/common/utils/retake.utils";
+import { hasPassingPercentage, isPassingScore } from "@/common/utils/pass-mark.util";
 @Injectable()
 export class AttemptsService {
   private readonly logger = new Logger(AttemptsService.name);
@@ -112,6 +113,7 @@ export class AttemptsService {
         "test.title",
         "test.timeDuration",
         "test.passingMarks",
+        "test.passingPercentage",
         "test.description",
       ])
       .where("test.testId = :testId", { testId })
@@ -911,6 +913,7 @@ export class AttemptsService {
       showTime: test.showTime,
       type: test.type,
       passingMarks: test.passingMarks,
+      passingPercentage: test.passingPercentage ?? null,
 
       // Test display settings
       showCorrectAnswer: test.showCorrectAnswer,
@@ -1709,10 +1712,12 @@ export class AttemptsService {
 
       if (test.isObjective) {
         attempt.reviewStatus = ReviewStatus.REVIEWED;
-        attempt.result =
-          totalAnswersScore >= test.passingMarks
-            ? ResultType.PASS
-            : ResultType.FAIL;
+        attempt.result = await this.resolveAttemptResult(
+          totalAnswersScore,
+          attempt,
+          test,
+          authContext
+        );
         // OPTIMIZATION: Make LMS update non-blocking (fire and forget)
         // This prevents blocking on external service, improving response time by 50-90%
         if (attempt.result === ResultType.PASS) {
@@ -1912,10 +1917,12 @@ export class AttemptsService {
 
     // Only set result when attempt is fully reviewed
     if (attemptReviewStatus === ReviewStatus.REVIEWED) {
-      attempt.result =
-        validatedFinalScore >= test.passingMarks
-          ? ResultType.PASS
-          : ResultType.FAIL;
+      attempt.result = await this.resolveAttemptResult(
+        validatedFinalScore,
+        attempt,
+        test,
+        authContext
+      );
 
       // Call LMS service to update test progress when review is complete
       // This ensures LMS status is updated when marks change (both PASS and FAIL)
@@ -2017,6 +2024,7 @@ export class AttemptsService {
       timeDuration: originalTest.timeDuration,
       attempts: 1, // Generated tests can only be attempted once
       passingMarks: originalTest.passingMarks,
+      passingPercentage: originalTest.passingPercentage,
       description: originalTest.description,
       status: originalTest.status,
       tenantId: authContext.tenantId,
@@ -2184,6 +2192,44 @@ export class AttemptsService {
    * @param authContext - Authentication context for tenant/organization filtering
    * @returns Promise<number> - The total score from all answers
    */
+  /**
+   * Total marks of every question in the attempt's test (the generated test for rule-based
+   * attempts). Used to turn a score into a percentage for passingPercentage (Task 53).
+   * Falls back to the test's totalMarks when its questions can't be summed.
+   */
+  private async getAttemptMaxMarks(
+    attempt: TestAttempt,
+    test: Test,
+    authContext: AuthContext
+  ): Promise<number> {
+    const testId = attempt.resolvedTestId || attempt.testId;
+    const result = await this.testQuestionRepository
+      .createQueryBuilder("tq")
+      .innerJoin(Question, "q", "q.questionId = tq.questionId")
+      .select("COALESCE(SUM(q.marks), 0)", "maxMarks")
+      .where("tq.testId = :testId", { testId })
+      .andWhere("tq.tenantId = :tenantId", { tenantId: authContext.tenantId })
+      .andWhere("tq.organisationId = :organisationId", {
+        organisationId: authContext.organisationId,
+      })
+      .getRawOne();
+    const summed = parseFloat(result?.maxMarks || "0");
+    return summed > 0 ? summed : Number(test?.totalMarks) || 0;
+  }
+
+  /** PASS / FAIL for a score, by passingPercentage when the test has one, else passingMarks */
+  private async resolveAttemptResult(
+    score: number,
+    attempt: TestAttempt,
+    test: Test,
+    authContext: AuthContext
+  ): Promise<ResultType> {
+    const maxMarks = hasPassingPercentage(test)
+      ? await this.getAttemptMaxMarks(attempt, test, authContext)
+      : 0;
+    return isPassingScore(score, test, maxMarks) ? ResultType.PASS : ResultType.FAIL;
+  }
+
   private async calculateTotalAttemptScore(
     attemptId: string,
     authContext: AuthContext
@@ -3154,8 +3200,12 @@ export class AttemptsService {
     );
 
     // Determine result based on passing marks
-    const result =
-      totalScore >= test.passingMarks ? ResultType.PASS : ResultType.FAIL;
+    const result = await this.resolveAttemptResult(
+      totalScore,
+      attempt,
+      test,
+      authContext
+    );
 
     // Update attempt with new score and result
     attempt.score = Number(totalScore) || 0;

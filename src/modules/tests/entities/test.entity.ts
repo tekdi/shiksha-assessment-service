@@ -150,6 +150,23 @@ export class Test {
   @Column({ type: 'integer', default: 0 })
   passingMarks: number;
 
+  /**
+   * Pass mark as a percentage of the attempt's total marks (0-100). When set it decides
+   * pass/fail instead of passingMarks; tests without it keep using passingMarks.
+   */
+  @ApiProperty({ required: false, nullable: true })
+  @Column({
+    type: 'numeric',
+    precision: 5,
+    scale: 2,
+    nullable: true,
+    transformer: {
+      to: (value?: number | null) => value,
+      from: (value?: string | null) => (value === null || value === undefined ? null : Number(value)),
+    },
+  })
+  passingPercentage: number | null;
+
   @ApiProperty({ required: false })
   @Column({ type: 'text', nullable: true })
   image: string;
