@@ -431,6 +431,14 @@ export class ResumeAttemptDto {
   passingMarks: number;
 
   @ApiProperty({
+    description: 'Pass mark as a percentage of total marks; null when the test uses passingMarks',
+    example: 70,
+    nullable: true,
+    required: false,
+  })
+  passingPercentage?: number | null;
+
+  @ApiProperty({
     description: 'Whether to show correct answers',
     example: false,
   })

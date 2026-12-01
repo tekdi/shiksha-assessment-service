@@ -26,6 +26,7 @@ import { TestRule } from './entities/test-rule.entity';
 import { ResultType } from './entities/test-attempt.entity';
 import { ConfigService } from '@nestjs/config';
 import { isRetakeUntilPassEnabled } from '@/common/utils/retake.utils';
+import { hasPassingPercentage, isPassingScore } from '@/common/utils/pass-mark.util';
 import axios from 'axios';
 import { CacheService } from '../cache/cache.service';
 import { CacheConfigService } from '../cache/cache-config.service';
@@ -1341,6 +1342,8 @@ export class TestsService {
           'test.allowResubmission',
           'test.isObjective',
           'test.passingMarks',
+          'test.passingPercentage',
+          'test.totalMarks',
           'test.showCorrectAnswer',
         ])
         .where('test.testId = :testId', { testId })
@@ -1404,7 +1407,20 @@ export class TestsService {
 
         if (averageData) {
           finalScore = averageData.averageScore;
-          finalResult = finalScore >= test.passingMarks ? ResultType.PASS : ResultType.FAIL; // PASS or FAIL
+          // Task 53: by passingPercentage when set (total marks of the test's questions), else passingMarks
+          let maxMarks = 0;
+          if (hasPassingPercentage(test)) {
+            const raw = await this.testQuestionRepository
+              .createQueryBuilder('tq')
+              .innerJoin(Question, 'q', 'q.questionId = tq.questionId')
+              .select('COALESCE(SUM(q.marks), 0)', 'maxMarks')
+              .where('tq.testId = :testId', { testId })
+              .andWhere('tq.tenantId = :tenantId', { tenantId: authContext.tenantId })
+              .andWhere('tq.organisationId = :organisationId', { organisationId: authContext.organisationId })
+              .getRawOne();
+            maxMarks = parseFloat(raw?.maxMarks || '0') || Number(test.totalMarks) || 0;
+          }
+          finalResult = isPassingScore(finalScore, test, maxMarks) ? ResultType.PASS : ResultType.FAIL;
 
           // Use the last submitted attempt for attemptId reference
           if (lastSubmittedAttempt) {
@@ -1905,6 +1921,7 @@ export class TestsService {
         timeFinishedDuration: originalTest.timeFinishedDuration,
         totalMarks: originalTest.totalMarks,
         passingMarks: originalTest.passingMarks,
+        passingPercentage: originalTest.passingPercentage,
         image: originalTest.image,
         startDate: originalTest.startDate,
         endDate: originalTest.endDate,
