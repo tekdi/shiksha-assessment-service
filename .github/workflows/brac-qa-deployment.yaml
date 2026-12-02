@@ -1,55 +1,191 @@
-name: BRAC-QA - Deploy Shiksha Assessment Service
+name: BRAC Assessment - QA Deployment
 
 on:
   push:
     branches:
       - brac-release-1.0.0
+
   workflow_dispatch:
 
-# Never run two deploys against the same host at once; queue instead of cancelling a build mid-flight
-concurrency:
-  group: brac-qa-shiksha-assessment
-  cancel-in-progress: false
-
-permissions:
-  contents: read
+env:
+  GHCR_IMAGE: ghcr.io/${{ github.repository_owner }}/shiksha-assessment-service
 
 jobs:
-  deploy:
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    steps:
-      # Encode the .env secret so quotes/newlines in values can't break the remote shell
-      - name: Prepare env payload
-        id: envpayload
-        env:
-          QA_ENV_BRAC: ${{ secrets.QA_ENV_BRAC }}
-        run: |
-          payload=$(printf '%s' "$QA_ENV_BRAC" | base64 -w0)
-          echo "::add-mask::$payload"
-          echo "b64=$payload" >> "$GITHUB_OUTPUT"
 
-      - name: Deploy on QA server
-        uses: appleboy/ssh-action@v1.2.2   # pinned; bump deliberately
-        env:
-          ENV_B64: ${{ steps.envpayload.outputs.b64 }}
+  # ============================================================
+  # BUILD AND DEPLOY QA
+  # ============================================================
+  build-and-deploy-qa:
+    name: Build and Deploy QA
+    runs-on: ubuntu-latest
+
+    environment:
+      name: qa
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+
+      # --------------------------------------------------------
+      # Checkout
+      # --------------------------------------------------------
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      # --------------------------------------------------------
+      # Generate QA Image Tag
+      # --------------------------------------------------------
+      - name: Generate Image Tag
+        id: image_tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE_TAG="qa-${GITHUB_SHA::12}"
+          echo "IMAGE_TAG=${IMAGE_TAG}" >> "$GITHUB_ENV"
+          echo "image_tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Generated QA Image: ${IMAGE_TAG}"
+      # --------------------------------------------------------
+      # Login to GHCR
+      # --------------------------------------------------------
+      - name: Login to GHCR
+        uses: docker/login-action@v3
         with:
-          host: ${{ secrets.QA_BRAC_HOST }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # --------------------------------------------------------
+      # Setup Buildx
+      # --------------------------------------------------------
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # --------------------------------------------------------
+      # Build and Push Multi-Architecture Image
+      # --------------------------------------------------------
+      - name: Build and Push Docker Image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./app
+          push: true
+          platforms: linux/amd64,linux/arm64
+          tags: |
+            ${{ env.GHCR_IMAGE }}:${{ env.IMAGE_TAG }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # --------------------------------------------------------
+      # Verify GHCR Image
+      # --------------------------------------------------------
+      - name: Verify Image in GHCR
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="${GHCR_IMAGE}:${IMAGE_TAG}"
+          for attempt in {1..5}; do
+            if docker buildx imagetools inspect "${IMAGE}" >/dev/null 2>&1; then
+              echo "GHCR image verified: ${IMAGE}"
+              exit 0
+            fi
+            echo "Image not available. Retry ${attempt}/5"
+            sleep 5
+          done
+          echo "ERROR: Image not found in GHCR."
+          exit 1
+      # --------------------------------------------------------
+      # Deploy to QA EC2
+      # --------------------------------------------------------
+      - name: Deploy to QA Server
+        uses: appleboy/ssh-action@v1.2.2
+
+        env:
+          GHCR_USERNAME: ${{ secrets.GHCR_USERNAME }}
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+          IMAGE_TAG: ${{ env.IMAGE_TAG }}
+          ENV_BRAC: ${{ secrets.ENV_BRAC }}
+          TARGET_DIR: ${{ secrets.TARGET_DIR }}
+
+        with:
+          host: ${{ secrets.HOST_NAME }}
           username: ${{ secrets.USERNAME }}
           key: ${{ secrets.SSH_KEY }}
-          port: ${{ secrets.PORT }}
-          timeout: 60s            # SSH connect timeout
-          command_timeout: 30m    # remote script runtime (default is 10m -> your failure)
-          script_stop: true       # abort on first failing command
-          envs: ENV_B64
+          port: ${{ secrets.SSH_PORT }}
+
+          envs: GHCR_USERNAME,GHCR_TOKEN,IMAGE_TAG,ENV_BRAC,TARGET_DIR
+
           script: |
-            set -euo pipefail
-            cd "${{ secrets.TARGET_DIR_QA }}"
-
+            set -eu
+            echo "========================================="
+            echo "BRAC Reporting QA Deployment"
+            echo "Image: ${IMAGE_TAG}"
+            echo "========================================="
+            cd "${TARGET_DIR}"
+            # Backup existing environment
             if [ -f .env ]; then
-              cp -p .env .env-bkp
+              cp .env ".env-bkp-$(date +%Y%m%d-%H%M%S)"
             fi
-            echo "$ENV_B64" | base64 -d > .env
+            # Update environment
+            printf '%s\n' "${ENV_BRAC}" > .env
             chmod 600 .env
-
-            time ./deploy.sh
+            # Deploy
+            ./deploy.sh "${IMAGE_TAG}"
+            echo "QA deployment completed successfully."
+      # --------------------------------------------------------
+      # Retain Latest 3 QA Image Versions
+      # --------------------------------------------------------
+      - name: Cleanup Old QA Images
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PACKAGE_OWNER: ${{ github.repository_owner }}
+          PACKAGE_NAME: shiksha-lms-service
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "========================================="
+          echo "GHCR QA Image Retention"
+          echo "Keeping latest 3 QA versions"
+          echo "========================================="
+          # Fetch all package versions, including pagination
+          VERSIONS=$(
+            gh api --paginate \
+              "/orgs/${PACKAGE_OWNER}/packages/container/${PACKAGE_NAME}/versions?per_page=100" \
+              --jq '.[] | {
+                id: .id,
+                created_at: .created_at,
+                tags: (.metadata.container.tags // [])
+              }' | jq -s '.'
+          )
+          # Only versions exclusively tagged with qa-
+          # Production-tagged versions are never deleted.
+          DELETE_IDS=$(
+            echo "${VERSIONS}" | jq -r '
+              [
+                .[]
+                | select(
+                    (.tags | length) > 0
+                    and all(.tags[]; startswith("qa-"))
+                  )
+              ]
+              | sort_by(.created_at)
+              | reverse
+              | .[3:][]
+              | .id
+            '
+          )
+          if [ -z "${DELETE_IDS}" ]; then
+            echo "No old QA images to delete."
+            exit 0
+          fi
+          while IFS= read -r VERSION_ID; do
+            [ -z "${VERSION_ID}" ] && continue
+            echo "Deleting old QA package version: ${VERSION_ID}"
+            gh api \
+              --method DELETE \
+              "/orgs/${PACKAGE_OWNER}/packages/container/${PACKAGE_NAME}/versions/${VERSION_ID}"
+          done <<< "${DELETE_IDS}"
+          echo "========================================="
+          echo "QA image cleanup completed."
+          echo "Latest 3 QA versions retained."
+          echo "========================================="
