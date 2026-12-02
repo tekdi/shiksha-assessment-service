@@ -135,7 +135,7 @@ jobs:
           host: ${{ secrets.HOST_NAME }}
           username: ${{ secrets.USERNAME }}
           key: ${{ secrets.SSH_KEY }}
-          port: ${{ secrets.SSH_PORT }}
+          port: ${{ secrets.PORT }}
 
           envs: GHCR_USERNAME,GHCR_TOKEN,IMAGE_TAG,ENV_BRAC,TARGET_DIR
 
