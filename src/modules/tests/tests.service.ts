@@ -28,6 +28,7 @@ import { ConfigService } from '@nestjs/config';
 import axios from 'axios';
 import { CacheService } from '../cache/cache.service';
 import { CacheConfigService } from '../cache/cache-config.service';
+import { formatDateAnswer } from '@/common/utils/date-only.util';
 
 @Injectable()
 export class TestsService {
@@ -2414,7 +2415,8 @@ export class TestsService {
         tua."score",
         q."marks" as "maxScore",
         tua."feedbackRating",
-        tua."aiFeedback"
+        tua."aiFeedback",
+        q."params"->>'dateFormat' as "dateFormat"
       FROM "testUserAnswers" tua
       INNER JOIN "testAttempts" ta ON tua."attemptId" = ta."attemptId"
       INNER JOIN questions q ON tua."questionId" = q."questionId"
@@ -2469,6 +2471,9 @@ export class TestsService {
         } else if (answerData.file) {
           // File question (feedback/reflection) - AWS S3 URL from LMS file upload
           processedAnswer = answerData.file;
+        } else if (answerData.date) {
+          // Date question - stored year-first, shown in the question's chosen format
+          processedAnswer = formatDateAnswer(answerData.date, answer.dateFormat);
         } else if (answerData.selectedOptionIds && Array.isArray(answerData.selectedOptionIds)) {
           // Objective question with selected option IDs
           const options = optionsMap.get(answer.questionId);
