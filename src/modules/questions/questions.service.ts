@@ -1,4 +1,5 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, Optional } from '@nestjs/common';
+import { DevRevSyncQueue } from '../devrev-sync/devrev-sync.queue';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, QueryRunner, IsNull, Not, In } from 'typeorm';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
@@ -49,6 +50,7 @@ export class QuestionsService {
     private readonly testsService: TestsService,
     private readonly dataSource: DataSource,
     private readonly orderingService: OrderingService,
+    @Optional() private readonly devRevSync?: DevRevSyncQueue,
   ) {}
 
   /**
@@ -94,7 +96,7 @@ export class QuestionsService {
   }
 
   async create(createQuestionDto: CreateQuestionDto, authContext: AuthContext): Promise<Question> {
-    const { options, testId, sectionId, isCompulsory, optionId, parentId, ...questionData } = createQuestionDto;
+    const { options, testId, sectionId, isCompulsory, syncToDevrev, optionId, parentId, ...questionData } = createQuestionDto;
     
     // Validate input parameters first
     if (testId && !sectionId) {
@@ -223,6 +225,7 @@ export class QuestionsService {
           ordering: await this.orderingService.getNextQuestionOrderWithRunner(queryRunner, testId, sectionId, authContext),
           isCompulsory: isCompulsory || false,
           isConditional: !!parentId, // Set isConditional based on whether question has parentId
+          syncToDevrev: syncToDevrev ?? true,
           tenantId: authContext.tenantId,
           organisationId: authContext.organisationId,
         });
@@ -437,7 +440,13 @@ export class QuestionsService {
 
   async update(id: string, updateQuestionDto: UpdateQuestionDto, authContext: AuthContext): Promise<Question> {
     const question = await this.findOne(id, authContext);
-    const { options, optionId, parentId, isCompulsory, testId, sectionId, ...questionData } = updateQuestionDto;
+    const { options, optionId, parentId, isCompulsory, syncToDevrev, testId, sectionId, ...questionData } = updateQuestionDto;
+
+    // The DevRev sync flag lives on one test–question link. A question can be in
+    // several tests, so it is never changed on all of them at once.
+    if (syncToDevrev !== undefined && !(testId && sectionId)) {
+      throw new BadRequestException('syncToDevrev can only be set together with testId and sectionId');
+    }
 
     // Validate conditional question parameters
     await this.validateConditionalQuestionParameters(optionId, parentId, authContext);
@@ -565,6 +574,11 @@ export class QuestionsService {
       await this.updateTestQuestionConditionalFlag(id, !!parentId, authContext);
     }
 
+    // Update the DevRev sync flag on this test–question link
+    if (syncToDevrev !== undefined && testId && sectionId) {
+      await this.applyLinkSyncFlag(id, testId, sectionId, syncToDevrev, authContext);
+    }
+
     // Update isCompulsory in TestQuestion if provided
     if (isCompulsory !== undefined) {
       if (testId && sectionId) {
@@ -643,6 +657,57 @@ export class QuestionsService {
    * @param isConditional - Whether the question is conditional
    * @param authContext - Authentication context
    */
+  /**
+   * Sets syncToDevrev on one test–question link and, if it changed, queues a
+   * DevRev re-sync of every learner with an attempt on that test.
+   */
+  async applyLinkSyncFlag(
+    questionId: string,
+    testId: string,
+    sectionId: string,
+    syncToDevrev: boolean,
+    authContext: AuthContext,
+  ): Promise<void> {
+    const previous = await this.updateLinkSyncFlag(questionId, testId, sectionId, syncToDevrev, authContext);
+    if (previous !== null) {
+      this.devRevSync?.flagChanged(testId, {
+        what: `question ${questionId} syncToDevrev`,
+        nowOn: syncToDevrev,
+        questionId,
+      });
+    }
+  }
+
+  /**
+   * Sets syncToDevrev on one test–question link. Returns the previous value, or
+   * null when nothing changed.
+   */
+  private async updateLinkSyncFlag(
+    questionId: string,
+    testId: string,
+    sectionId: string,
+    syncToDevrev: boolean,
+    authContext: AuthContext,
+  ): Promise<boolean | null> {
+    const link = await this.testQuestionRepository.findOne({
+      where: {
+        questionId,
+        testId,
+        sectionId,
+        tenantId: authContext.tenantId,
+        organisationId: authContext.organisationId,
+      },
+    });
+    if (!link) {
+      throw new NotFoundException('Question is not associated with the specified test and section');
+    }
+    if (link.syncToDevrev === syncToDevrev) return null;
+    const previous = link.syncToDevrev;
+    link.syncToDevrev = syncToDevrev;
+    await this.testQuestionRepository.save(link);
+    return previous;
+  }
+
   private async updateTestQuestionConditionalFlag(questionId: string, isConditional: boolean, authContext: AuthContext): Promise<void> {
     try {
       // Update all TestQuestion records for this question within the current tenant/organization

@@ -1,4 +1,5 @@
-import { Injectable, NotFoundException, BadRequestException, Logger } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, Logger, Optional } from '@nestjs/common';
+import { DevRevSyncQueue } from '../devrev-sync/devrev-sync.queue';
 import { InjectRepository, InjectDataSource } from '@nestjs/typeorm';
 import { Repository, Like, Between, In, Not, FindOptionsWhere, DataSource, IsNull } from 'typeorm';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
@@ -59,6 +60,7 @@ export class TestsService {
     private readonly configService: ConfigService,
     private readonly cacheService: CacheService,
     private readonly cacheConfig: CacheConfigService,
+    @Optional() private readonly devRevSync?: DevRevSyncQueue,
   ) {}
 
   /**
@@ -495,6 +497,7 @@ export class TestsService {
 
   async update(id: string, updateTestDto: UpdateTestDto, authContext: AuthContext): Promise<Test> {
     const test = await this.findOne(id, authContext);
+    const wasSyncedToDevrev = test.syncToDevrev === true;
 
     Object.assign(test, {
       ...updateTestDto,
@@ -502,6 +505,11 @@ export class TestsService {
     });
 
     const updatedTest = await this.testRepository.save(test);
+
+    // DevRev sync: re-sync every learner with an attempt when the test flag changes.
+    if (updateTestDto.syncToDevrev !== undefined && updateTestDto.syncToDevrev !== wasSyncedToDevrev) {
+      this.devRevSync?.flagChanged(id, { what: 'test syncToDevrev', nowOn: updateTestDto.syncToDevrev });
+    }
 
     // Invalidate cache for this test hierarchy
     await this.invalidateTestHierarchyCache(id, authContext.tenantId, authContext.organisationId);
@@ -1026,7 +1034,7 @@ export class TestsService {
     };
   }
 
-  async addQuestionToTest(testId: string, sectionId: string, questionId: string, isCompulsory: boolean = true, authContext: AuthContext): Promise<void> {
+  async addQuestionToTest(testId: string, sectionId: string, questionId: string, isCompulsory: boolean = true, authContext: AuthContext, syncToDevrev: boolean = true): Promise<void> {
     // Validate test type and question addition
     await this.validateQuestionAddition(testId, authContext);
 
@@ -1054,6 +1062,7 @@ export class TestsService {
       questionId,
       ordering,
       isCompulsory,
+      syncToDevrev,
       tenantId: authContext.tenantId,
       organisationId: authContext.organisationId,
     });
@@ -1072,7 +1081,7 @@ export class TestsService {
     await this.invalidateTestHierarchyCache(testId, authContext.tenantId, authContext.organisationId);
   }
 
-  async addQuestionsBulkToTest(testId: string, sectionId: string, questions: Array<{ questionId: string; ordering?: number; isCompulsory?: boolean }>, authContext: AuthContext): Promise<{ added: number; skipped: number; errors: string[] }> {
+  async addQuestionsBulkToTest(testId: string, sectionId: string, questions: Array<{ questionId: string; ordering?: number; isCompulsory?: boolean; syncToDevrev?: boolean }>, authContext: AuthContext): Promise<{ added: number; skipped: number; errors: string[] }> {
     // Validate test type and question addition
     await this.validateQuestionAddition(testId, authContext);
 
@@ -1133,6 +1142,7 @@ export class TestsService {
       questionId: string;
       ordering: number;
       isCompulsory: boolean;
+      syncToDevrev: boolean;
       tenantId: string;
       organisationId: string;
     }> = [];
@@ -1159,6 +1169,7 @@ export class TestsService {
         questionId: questionData.questionId,
         ordering,
         isCompulsory: questionData.isCompulsory || false,
+        syncToDevrev: questionData.syncToDevrev ?? true,
         tenantId: authContext.tenantId,
         organisationId: authContext.organisationId,
       });
@@ -1911,6 +1922,8 @@ export class TestsService {
         ordering: originalTest.ordering,
         attempts: originalTest.attempts,
         attemptsGrading: originalTest.attemptsGrading,
+        // DevRev sync: a course cloned for a new cohort keeps the same sync setting.
+        syncToDevrev: originalTest.syncToDevrev ?? false,
         tenantId: authContext.tenantId,
         organisationId: authContext.organisationId,
         createdBy: authContext.userId,
@@ -2126,6 +2139,10 @@ export class TestsService {
             ruleId: originalTestQuestion.ruleId,
             isCompulsory: originalTestQuestion.isCompulsory,
             isConditional: originalTestQuestion.isConditional || false,
+            // DevRev sync: keep the question flag and its frozen number, so the
+            // cohort copy uses the same Q{n} as the source test.
+            syncToDevrev: originalTestQuestion.syncToDevrev ?? true,
+            devrevQuestionNumber: originalTestQuestion.devrevQuestionNumber ?? null,
             tenantId: authContext.tenantId,
             organisationId: authContext.organisationId,
           };
