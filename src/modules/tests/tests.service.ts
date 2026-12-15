@@ -1871,6 +1871,17 @@ export class TestsService {
       });
 
       if (!originalTest) {
+        // Debug: find out whether the test is missing entirely or filtered out by tenant/org
+        const anyTest = await queryRunner.manager.findOne(Test, {
+          where: { testId },
+          select: ['testId', 'tenantId', 'organisationId', 'status'] as any,
+        });
+        this.logger?.warn?.(
+          `[cloneTest] Not found. testId=${testId}, requested tenantId=${authContext.tenantId}, organisationId=${authContext.organisationId}. ` +
+            (anyTest
+              ? `Test EXISTS with tenantId=${anyTest.tenantId}, organisationId=${anyTest.organisationId} -> tenant/org mismatch`
+              : `Test does NOT exist in this DB (check lesson media.source / environment)`),
+        );
         throw new NotFoundException('Test not found');
       }
 
