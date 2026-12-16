@@ -3,7 +3,9 @@ import {
   NotFoundException,
   BadRequestException,
   Logger,
+  Optional,
 } from "@nestjs/common";
+import { DevRevSyncQueue } from "../devrev-sync/devrev-sync.queue";
 import { InjectRepository } from "@nestjs/typeorm";
 import { Repository, In, Not, DataSource } from "typeorm";
 import { ConfigService } from "@nestjs/config";
@@ -43,6 +45,7 @@ import { ResumeAttemptDto } from "./dto/resume-attempt.dto";
 import { TestSection } from "../tests/entities/test-section.entity";
 import { SectionStatus } from "../tests/dto/create-section.dto";
 import { QuestionStatus } from "../questions/entities/question.entity";
+import { getDateGranularity, isValidDateAnswer } from "@/common/utils/date-only.util";
 
 @Injectable()
 export class AttemptsService {
@@ -72,6 +75,7 @@ export class AttemptsService {
     private readonly questionPoolService: QuestionPoolService,
     private readonly configService: ConfigService,
     private readonly aiFeedbackService: AiFeedbackService,
+    @Optional() private readonly devRevSync?: DevRevSyncQueue,
   ) {}
 
   async startAttempt(
@@ -703,6 +707,12 @@ export class AttemptsService {
           return [{ file: answerData.file }];
         }
         break;
+
+      case QuestionType.DATE:
+        if (answerData.date) {
+          return [{ date: answerData.date }];
+        }
+        break;
     }
 
     return null;
@@ -1215,6 +1225,15 @@ export class AttemptsService {
           }
         }
 
+        if (
+          rawAns &&
+          typeof rawAns === "object" &&
+          rawAns.date != null &&
+          String(rawAns.date).trim() !== ""
+        ) {
+          this.assertValidDateAnswer(rawAns.date, question);
+        }
+
         const options = optionsMap.get(answerDto.questionId) || [];
         const existingAnswer = existingAnswersMap.get(answerDto.questionId);
 
@@ -1301,6 +1320,9 @@ export class AttemptsService {
 
       // Commit the transaction
       await queryRunner.commitTransaction();
+
+      // DevRev sync (flagged tests only): queued, debounced, never throws.
+      this.devRevSync?.answerSaved(attempt.userId, attempt.testId, test.syncToDevrev);
 
       return { message: "Answers submitted successfully" };
     } catch (error) {
@@ -1719,6 +1741,9 @@ export class AttemptsService {
 
     const savedAttempt = await this.attemptRepository.save(attempt);
 
+    // DevRev sync (flagged tests only): queued now, never throws.
+    this.devRevSync?.attemptSubmitted(savedAttempt.userId, savedAttempt.testId, test.syncToDevrev);
+
     // OPTIMIZATION: Make plugin event non-blocking (fire and forget)
     // This prevents blocking on plugin service, improving response time by 10-30%
     this.triggerPluginEvent(
@@ -1900,6 +1925,9 @@ export class AttemptsService {
     }
 
     const savedAttempt = await this.attemptRepository.save(attempt);
+
+    // DevRev sync (flagged tests only): queued now, never throws.
+    this.devRevSync?.reviewerScored(savedAttempt.userId, savedAttempt.testId, test.syncToDevrev);
 
     // Trigger plugin event
     await this.triggerPluginEvent(
@@ -2258,6 +2286,8 @@ export class AttemptsService {
         break;
 
       case QuestionType.FILE:
+      case QuestionType.DATE:
+        // Manually reviewed (tests containing these are never objective)
         score = 0;
         break;
 
@@ -2268,6 +2298,26 @@ export class AttemptsService {
     // Ensure the score is always a valid number
     const numericScore = Number(score);
     return isNaN(numericScore) ? 0 : numericScore;
+  }
+
+  /**
+   * Validates `answer.date`: only allowed on `date` questions, and must match the question's
+   * format granularity (YYYY-MM-DD / YYYY-MM / YYYY) and be a real date.
+   */
+  private assertValidDateAnswer(date: string, question: Question): void {
+    if (question.type !== QuestionType.DATE) {
+      throw new BadRequestException(
+        'Answer field "date" is only allowed for questions of type "date".'
+      );
+    }
+    const granularity = getDateGranularity(question.params?.dateFormat);
+    if (!isValidDateAnswer(date, granularity)) {
+      const expected =
+        granularity === "day" ? "YYYY-MM-DD" : granularity === "month" ? "YYYY-MM" : "YYYY";
+      throw new BadRequestException(
+        `answer.date must be a valid date in ${expected} format for this question.`
+      );
+    }
   }
 
   /**
@@ -2909,6 +2959,11 @@ export class AttemptsService {
       ) {
         transformedUserAnswer = { file: parsedAnswer.file };
       } else if (
+        question.type === QuestionType.DATE &&
+        parsedAnswer.date
+      ) {
+        transformedUserAnswer = { date: parsedAnswer.date };
+      } else if (
         question.type === QuestionType.FILL_BLANK &&
         (parsedAnswer.blanks || parsedAnswer.selectedOptionIds)
       ) {
@@ -3158,6 +3213,9 @@ export class AttemptsService {
 
     // Save attempt locally only after successful LMS update
     const savedAttempt = await this.attemptRepository.save(attempt);
+
+    // DevRev sync (flagged tests only): queued now, never throws.
+    this.devRevSync?.reviewerScored(savedAttempt.userId, savedAttempt.testId, test.syncToDevrev);
 
     return savedAttempt;
   }

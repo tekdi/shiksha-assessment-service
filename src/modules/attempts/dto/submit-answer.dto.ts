@@ -1,6 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsString, IsOptional, IsArray, IsUUID, ValidateNested, IsNumber } from 'class-validator';
+import { IsString, IsOptional, IsArray, IsUUID, ValidateNested, IsNumber, Matches } from 'class-validator';
 import { Type } from 'class-transformer';
+import { DATE_ANSWER_REGEX } from '@/common/utils/date-only.util';
 
 export class AnswerDto {
   @ApiPropertyOptional({ type: [String] })
@@ -40,6 +41,16 @@ export class AnswerDto {
   @IsOptional()
   @IsString()
   file?: string; // For file upload questions (feedback/reflection forms)
+
+  @ApiPropertyOptional({
+    description:
+      'Selected date for date-type questions, year-first to match the question format: YYYY-MM-DD (DD/MM/YYYY), YYYY-MM (MM/YYYY) or YYYY (YYYY).',
+    example: '2026-11-27',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(DATE_ANSWER_REGEX, { message: 'answer.date must be YYYY-MM-DD, YYYY-MM or YYYY' })
+  date?: string; // For date questions
 }
 
 export class SubmitAnswerDto {

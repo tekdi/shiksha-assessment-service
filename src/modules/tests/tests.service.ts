@@ -1,4 +1,5 @@
-import { Injectable, NotFoundException, BadRequestException, Logger } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, Logger, Optional } from '@nestjs/common';
+import { DevRevSyncQueue } from '../devrev-sync/devrev-sync.queue';
 import { InjectRepository, InjectDataSource } from '@nestjs/typeorm';
 import { Repository, Like, Between, In, Not, FindOptionsWhere, DataSource, IsNull } from 'typeorm';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
@@ -28,6 +29,7 @@ import { ConfigService } from '@nestjs/config';
 import axios from 'axios';
 import { CacheService } from '../cache/cache.service';
 import { CacheConfigService } from '../cache/cache-config.service';
+import { formatDateAnswer } from '@/common/utils/date-only.util';
 
 @Injectable()
 export class TestsService {
@@ -58,6 +60,7 @@ export class TestsService {
     private readonly configService: ConfigService,
     private readonly cacheService: CacheService,
     private readonly cacheConfig: CacheConfigService,
+    @Optional() private readonly devRevSync?: DevRevSyncQueue,
   ) {}
 
   /**
@@ -110,7 +113,8 @@ export class TestsService {
         'sectionId',
         'ruleId',
         'isCompulsory',
-        'isConditional'
+        'isConditional',
+        'syncToDevrev'
       ],
       order: { ordering: 'ASC' },
     });
@@ -122,9 +126,12 @@ export class TestsService {
     const isCompulsoryMap = new Map<string, boolean>();
     // Create a map of questionId -> ordering for all test questions (including child questions)
     const questionOrderingMap = new Map<string, number>();
+    // questionId -> the link's DevRev sync flag, for top-level and child questions
+    const syncToDevrevMap = new Map<string, boolean>();
     for (const tq of testQuestions) {
       isCompulsoryMap.set(tq.questionId, tq.isCompulsory);
       questionOrderingMap.set(tq.questionId, tq.ordering);
+      syncToDevrevMap.set(tq.questionId, tq.syncToDevrev);
     }
     
     // Log ordering map for debugging (only for conditional questions)
@@ -159,7 +166,7 @@ export class TestsService {
       .map(testQuestion => testQuestion.questionId);
 
     if (questionIds.length === 0) {
-      return { test, testQuestions, questionsMap: new Map(), childQuestionsByParent: new Map(), isCompulsoryMap, questionOrderingMap };
+      return { test, testQuestions, questionsMap: new Map(), childQuestionsByParent: new Map(), isCompulsoryMap, questionOrderingMap, syncToDevrevMap };
     }
 
     // Fetch only parent questions (non-conditional) with options, excluding archived
@@ -231,7 +238,7 @@ export class TestsService {
       });
     }
 
-    return { test, testQuestions, questionsMap, childQuestionsByParent, isCompulsoryMap, questionOrderingMap };
+    return { test, testQuestions, questionsMap, childQuestionsByParent, isCompulsoryMap, questionOrderingMap, syncToDevrevMap };
   }
 
   /**
@@ -244,6 +251,7 @@ export class TestsService {
    * @param transformMethod - Method to use for transformation
    * @param isCompulsoryMap - Map of questionId -> isCompulsory
    * @param questionOrderingMap - Map of questionId -> ordering from TestQuestion
+   * @param syncToDevrevMap - Map of questionId -> TestQuestion.syncToDevrev
    */
   private async transformAndAttachQuestions(
     test: Test,
@@ -253,7 +261,8 @@ export class TestsService {
     authContext: AuthContext,
     transformMethod: (question: Question, showCorrectOptions: boolean, authContext: AuthContext, childQuestionsByParent: Map<string, Question[]>, isCompulsoryMap: Map<string, boolean>, questionOrderingMap: Map<string, number>) => Promise<any>,
     isCompulsoryMap: Map<string, boolean>,
-    questionOrderingMap: Map<string, number>
+    questionOrderingMap: Map<string, number>,
+    syncToDevrevMap: Map<string, boolean>
   ) {
     // Transform questions and attach to test questions
     for (const section of test.sections) {
@@ -292,6 +301,7 @@ export class TestsService {
 
           // Replace the test question with the complete question data
           Object.assign(testQuestion, transformedQuestion);
+          this.applySyncToDevrevFlags(testQuestion, syncToDevrevMap);
         }
       }
     }
@@ -494,6 +504,7 @@ export class TestsService {
 
   async update(id: string, updateTestDto: UpdateTestDto, authContext: AuthContext): Promise<Test> {
     const test = await this.findOne(id, authContext);
+    const wasSyncedToDevrev = test.syncToDevrev === true;
 
     Object.assign(test, {
       ...updateTestDto,
@@ -501,6 +512,11 @@ export class TestsService {
     });
 
     const updatedTest = await this.testRepository.save(test);
+
+    // DevRev sync: re-sync every learner with an attempt when the test flag changes.
+    if (updateTestDto.syncToDevrev !== undefined && updateTestDto.syncToDevrev !== wasSyncedToDevrev) {
+      this.devRevSync?.flagChanged(id, { what: 'test syncToDevrev', nowOn: updateTestDto.syncToDevrev });
+    }
 
     // Invalidate cache for this test hierarchy
     await this.invalidateTestHierarchyCache(id, authContext.tenantId, authContext.organisationId);
@@ -566,6 +582,28 @@ export class TestsService {
     }
   }
 
+  /**
+   * Sets syncToDevrev (the test–question link's DevRev sync flag) on a question
+   * of the hierarchy and on its child questions, wherever the views nest them:
+   * childQuestion (admin), options[].childQuestion (learner) and
+   * options[].AssociatedQuestion (admin).
+   */
+  private applySyncToDevrevFlags(question: any, syncToDevrevMap: Map<string, boolean>, depth = 0): void {
+    if (!question || typeof question !== 'object' || depth > 20) return;
+    const flag = syncToDevrevMap.get(question.questionId);
+    if (flag !== undefined) question.syncToDevrev = flag;
+    const children = [
+      ...(Array.isArray(question.childQuestion) ? question.childQuestion : []),
+      ...(Array.isArray(question.options)
+        ? question.options.flatMap((option: any) => [
+            ...(Array.isArray(option?.childQuestion) ? option.childQuestion : []),
+            ...(Array.isArray(option?.AssociatedQuestion) ? option.AssociatedQuestion : []),
+          ])
+        : []),
+    ];
+    for (const child of children) this.applySyncToDevrevFlags(child, syncToDevrevMap, depth + 1);
+  }
+
   // Learner view
 
   async getTestHierarchy(id: string, showCorrectOptions: boolean, authContext: AuthContext) {
@@ -575,7 +613,7 @@ export class TestsService {
       this.logger.debug(`Assessment cache disabled, fetching test hierarchy from DB: ${id}`);
       
       // Fetch common test hierarchy data
-      const { test, questionsMap, childQuestionsByParent, isCompulsoryMap, questionOrderingMap } = await this.fetchTestHierarchyData(id, authContext);
+      const { test, questionsMap, childQuestionsByParent, isCompulsoryMap, questionOrderingMap, syncToDevrevMap } = await this.fetchTestHierarchyData(id, authContext);
 
       // Transform and attach questions using learner transformation method
       await this.transformAndAttachQuestions(
@@ -586,7 +624,8 @@ export class TestsService {
         authContext,
         this.transformQuestionWithConditionals.bind(this),
         isCompulsoryMap,
-        questionOrderingMap
+        questionOrderingMap,
+        syncToDevrevMap
       );
 
       return test;
@@ -615,7 +654,7 @@ export class TestsService {
     this.logger.debug(`Cache MISS for test hierarchy: ${id}`);
 
     // Fetch common test hierarchy data
-    const { test, questionsMap, childQuestionsByParent, isCompulsoryMap, questionOrderingMap } = await this.fetchTestHierarchyData(id, authContext);
+    const { test, questionsMap, childQuestionsByParent, isCompulsoryMap, questionOrderingMap, syncToDevrevMap } = await this.fetchTestHierarchyData(id, authContext);
 
     // Transform and attach questions using learner transformation method
     await this.transformAndAttachQuestions(
@@ -626,7 +665,8 @@ export class TestsService {
       authContext,
       this.transformQuestionWithConditionals.bind(this),
       isCompulsoryMap,
-      questionOrderingMap
+      questionOrderingMap,
+      syncToDevrevMap
     );
 
     // Cache the result (best-effort, non-blocking)
@@ -649,7 +689,7 @@ export class TestsService {
   // Admin view
   async getTestHierarchyAdmin(id: string, showCorrectOptions: boolean, authContext: AuthContext) {
     // Fetch common test hierarchy data
-    const { test, questionsMap, childQuestionsByParent, isCompulsoryMap, questionOrderingMap } = await this.fetchTestHierarchyData(id, authContext);
+    const { test, questionsMap, childQuestionsByParent, isCompulsoryMap, questionOrderingMap, syncToDevrevMap } = await this.fetchTestHierarchyData(id, authContext);
 
     // Transform and attach questions using admin transformation method
     await this.transformAndAttachQuestions(
@@ -660,7 +700,8 @@ export class TestsService {
       authContext,
       this.transformQuestionWithConditionalsAdmin.bind(this),
       isCompulsoryMap,
-      questionOrderingMap
+      questionOrderingMap,
+      syncToDevrevMap
     );
 
     return test;
@@ -1025,7 +1066,7 @@ export class TestsService {
     };
   }
 
-  async addQuestionToTest(testId: string, sectionId: string, questionId: string, isCompulsory: boolean = true, authContext: AuthContext): Promise<void> {
+  async addQuestionToTest(testId: string, sectionId: string, questionId: string, isCompulsory: boolean = true, authContext: AuthContext, syncToDevrev: boolean = true): Promise<void> {
     // Validate test type and question addition
     await this.validateQuestionAddition(testId, authContext);
 
@@ -1053,6 +1094,7 @@ export class TestsService {
       questionId,
       ordering,
       isCompulsory,
+      syncToDevrev,
       tenantId: authContext.tenantId,
       organisationId: authContext.organisationId,
     });
@@ -1071,7 +1113,7 @@ export class TestsService {
     await this.invalidateTestHierarchyCache(testId, authContext.tenantId, authContext.organisationId);
   }
 
-  async addQuestionsBulkToTest(testId: string, sectionId: string, questions: Array<{ questionId: string; ordering?: number; isCompulsory?: boolean }>, authContext: AuthContext): Promise<{ added: number; skipped: number; errors: string[] }> {
+  async addQuestionsBulkToTest(testId: string, sectionId: string, questions: Array<{ questionId: string; ordering?: number; isCompulsory?: boolean; syncToDevrev?: boolean }>, authContext: AuthContext): Promise<{ added: number; skipped: number; errors: string[] }> {
     // Validate test type and question addition
     await this.validateQuestionAddition(testId, authContext);
 
@@ -1132,6 +1174,7 @@ export class TestsService {
       questionId: string;
       ordering: number;
       isCompulsory: boolean;
+      syncToDevrev: boolean;
       tenantId: string;
       organisationId: string;
     }> = [];
@@ -1158,6 +1201,7 @@ export class TestsService {
         questionId: questionData.questionId,
         ordering,
         isCompulsory: questionData.isCompulsory || false,
+        syncToDevrev: questionData.syncToDevrev ?? true,
         tenantId: authContext.tenantId,
         organisationId: authContext.organisationId,
       });
@@ -1910,6 +1954,8 @@ export class TestsService {
         ordering: originalTest.ordering,
         attempts: originalTest.attempts,
         attemptsGrading: originalTest.attemptsGrading,
+        // DevRev sync: a course cloned for a new cohort keeps the same sync setting.
+        syncToDevrev: originalTest.syncToDevrev ?? false,
         tenantId: authContext.tenantId,
         organisationId: authContext.organisationId,
         createdBy: authContext.userId,
@@ -2125,6 +2171,10 @@ export class TestsService {
             ruleId: originalTestQuestion.ruleId,
             isCompulsory: originalTestQuestion.isCompulsory,
             isConditional: originalTestQuestion.isConditional || false,
+            // DevRev sync: keep the question flag and its frozen number, so the
+            // cohort copy uses the same Q{n} as the source test.
+            syncToDevrev: originalTestQuestion.syncToDevrev ?? true,
+            devrevQuestionNumber: originalTestQuestion.devrevQuestionNumber ?? null,
             tenantId: authContext.tenantId,
             organisationId: authContext.organisationId,
           };
@@ -2414,7 +2464,8 @@ export class TestsService {
         tua."score",
         q."marks" as "maxScore",
         tua."feedbackRating",
-        tua."aiFeedback"
+        tua."aiFeedback",
+        q."params"->>'dateFormat' as "dateFormat"
       FROM "testUserAnswers" tua
       INNER JOIN "testAttempts" ta ON tua."attemptId" = ta."attemptId"
       INNER JOIN questions q ON tua."questionId" = q."questionId"
@@ -2469,6 +2520,9 @@ export class TestsService {
         } else if (answerData.file) {
           // File question (feedback/reflection) - AWS S3 URL from LMS file upload
           processedAnswer = answerData.file;
+        } else if (answerData.date) {
+          // Date question - stored year-first, shown in the question's chosen format
+          processedAnswer = formatDateAnswer(answerData.date, answer.dateFormat);
         } else if (answerData.selectedOptionIds && Array.isArray(answerData.selectedOptionIds)) {
           // Objective question with selected option IDs
           const options = optionsMap.get(answer.questionId);
