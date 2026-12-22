@@ -247,6 +247,18 @@ export class Test {
   @Column({ type: 'text', nullable: true })
   aiAgentId: string;
 
+  @ApiProperty({ required: false, description: 'Send an email to the learner on first submission' })
+  @Column({ type: 'boolean', default: false })
+  sendSubmitEmail: boolean;
+
+  @ApiProperty({ required: false, description: 'Notification template key used for the submission email' })
+  @Column({ type: 'varchar', length: 255, nullable: true })
+  submitEmailTemplateKey: string | null;
+
+  @ApiProperty({ required: false, description: 'Notification template context (e.g. USER)' })
+  @Column({ type: 'varchar', length: 100, nullable: true })
+  submitEmailTemplateContext: string | null;
+
   @CreateDateColumn({ type: 'timestamp with time zone' })
   createdAt: Date;
 

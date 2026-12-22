@@ -45,6 +45,13 @@ import { SectionStatus } from "../tests/dto/create-section.dto";
 import { QuestionStatus } from "../questions/entities/question.entity";
 import { getDateGranularity, isValidDateAnswer } from "@/common/utils/date-only.util";
 
+/**
+ * Assessment context types that may send the "email on submission".
+ * For now only RCT surveys; add a context type here (and in the admin
+ * SubmitEmailSettings list) to enable it for other assessments.
+ */
+const SUBMIT_EMAIL_CONTEXT_TYPES: string[] = ["RCT_SURVEY"];
+
 @Injectable()
 export class AttemptsService {
   private readonly logger = new Logger(AttemptsService.name);
@@ -1728,12 +1735,31 @@ export class AttemptsService {
       }
     }
 
+    // Remember whether this is the first submit (resubmits must not re-send the email)
+    const isFirstSubmit = attempt.status !== AttemptStatus.SUBMITTED;
+
     // Update attempt status
     attempt.status = AttemptStatus.SUBMITTED;
     attempt.submittedAt = new Date();
     attempt.submissionType = SubmissionType.SELF;
 
     const savedAttempt = await this.attemptRepository.save(attempt);
+
+    // Fire-and-forget: submission email when the assessment has it switched on
+    if (
+      isFirstSubmit &&
+      !isObserver &&
+      test.sendSubmitEmail &&
+      test.submitEmailTemplateKey &&
+      SUBMIT_EMAIL_CONTEXT_TYPES.includes(test.contextType ?? "")
+    ) {
+      this.sendSubmitEmail(test, savedAttempt, authContext).catch((error) => {
+        this.logger.error(
+          `Failed to send submission email for attempt ${savedAttempt.attemptId}`,
+          { attemptId: savedAttempt.attemptId, testId: test.testId, error: error?.message },
+        );
+      });
+    }
 
     // OPTIMIZATION: Make plugin event non-blocking (fire and forget)
     // This prevents blocking on plugin service, improving response time by 10-30%
@@ -1788,6 +1814,73 @@ export class AttemptsService {
       result: savedAttempt.result,
       totalMarks: test.totalMarks,
     };
+  }
+
+  /**
+   * Sends the assessment's chosen notification template to the learner after submit.
+   * Learner name/email come from the user service (same call as AI feedback);
+   * the email goes through the notification service's /notification/send.
+   * Needs USER_SERVICE_URL and NOTIFICATION_SERVICE_URL; skipped (with a warning) if either is missing.
+   */
+  private async sendSubmitEmail(
+    test: Test,
+    attempt: TestAttempt,
+    authContext: AuthContext,
+  ): Promise<void> {
+    const userServiceUrl = this.configService.get<string>("USER_SERVICE_URL", "");
+    const notificationUrl = this.configService.get<string>("NOTIFICATION_SERVICE_URL", "");
+    if (!userServiceUrl || !notificationUrl || !authContext.token) {
+      this.logger.warn(
+        `Submission email skipped for test ${test.testId}: USER_SERVICE_URL, NOTIFICATION_SERVICE_URL or token missing`,
+      );
+      return;
+    }
+
+    const userResponse = await axios.get(`${userServiceUrl}/read/${attempt.userId}`, {
+      headers: {
+        Authorization: authContext.token,
+        tenantid: authContext.tenantId,
+        organisationId: authContext.organisationId,
+      },
+      timeout: 5_000,
+    });
+    const userData = userResponse.data?.result?.userData ?? {};
+    const email: string | undefined = userData.email;
+    if (!email) {
+      this.logger.warn(`Submission email skipped: no email for user ${attempt.userId}`);
+      return;
+    }
+
+    const firstName = userData.firstName ?? "";
+    const lastName = userData.lastName ?? "";
+    const submittedAt = attempt.submittedAt ?? new Date();
+
+    await axios.post(
+      `${notificationUrl.replace(/\/$/, "")}/notification/send`,
+      {
+        isQueue: false,
+        context: test.submitEmailTemplateContext || "USER",
+        key: test.submitEmailTemplateKey,
+        replacements: {
+          "{username}": `${firstName} ${lastName}`.trim(),
+          "{firstName}": firstName,
+          "{lastName}": lastName,
+          "{testTitle}": test.title,
+          "{submittedDate}": submittedAt.toLocaleDateString("en-GB", {
+            day: "numeric",
+            month: "short",
+            year: "numeric",
+          }),
+          "{currentYear}": String(submittedAt.getFullYear()),
+        },
+        email: { receipients: [email] },
+      },
+      { headers: { "Content-Type": "application/json" }, timeout: 10_000 },
+    );
+
+    this.logger.log(
+      `Submission email sent for attempt ${attempt.attemptId} (template ${test.submitEmailTemplateKey})`,
+    );
   }
 
   async reviewAttempt(
