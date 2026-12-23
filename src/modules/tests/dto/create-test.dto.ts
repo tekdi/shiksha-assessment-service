@@ -212,4 +212,12 @@ export class CreateTestDto {
   @IsOptional()
   @IsString()
   submitEmailTemplateContext?: string | null;
+  @ApiPropertyOptional({
+    description:
+      'Sync learner submissions of this test to DevRev. Questions can be excluded with their own syncToDevrev flag.',
+    default: false,
+  })
+  @IsOptional()
+  @IsBoolean()
+  syncToDevrev?: boolean;
 }

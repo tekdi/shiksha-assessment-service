@@ -1,4 +1,5 @@
-import { Injectable, Logger, OnModuleInit, Inject } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit, Inject, Optional } from '@nestjs/common';
+import { DevRevSyncQueue } from '../devrev-sync/devrev-sync.queue';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { Cache } from 'cache-manager';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -44,6 +45,7 @@ export class AiFeedbackJobService implements OnModuleInit {
     @InjectQueue(AI_FEEDBACK_QUEUE)
     private readonly aiFeedbackQueue: Queue<AiFeedbackQueueJobData>,
     @Inject(CACHE_MANAGER) private readonly cacheManager: Cache,
+    @Optional() private readonly devRevSync?: DevRevSyncQueue,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -232,6 +234,8 @@ export class AiFeedbackJobService implements OnModuleInit {
         aiReviewStatus: AI_REVIEW_STATUS_COMPLETED,
         aiModel: this.devRevService.configuredAgentId,
         aiPromptVersion: this.devRevService.promptVersion,
+        // New feedback replaces the old one, so any thumbs up/down given on it no longer applies
+        feedbackRating: null,
       });
 
       this.logger.log(
@@ -251,6 +255,9 @@ export class AiFeedbackJobService implements OnModuleInit {
     } catch (cacheErr) {
       this.logger.warn(`[handleMessageEvent] Cache invalidation failed (non-fatal): ${cacheErr?.message}`);
     }
+
+    // DevRev sync (flagged tests only): queued with a short delay, never throws.
+    this.devRevSync?.aiReviewFinished(job.attemptId, 'received');
   }
 
   async handleErrorEvent(agentResponse: DevRevAgentResponse): Promise<void> {
@@ -283,6 +290,9 @@ export class AiFeedbackJobService implements OnModuleInit {
     } catch (cacheErr) {
       this.logger.warn(`[handleErrorEvent] Cache invalidation failed (non-fatal): ${cacheErr?.message}`);
     }
+
+    // DevRev sync (flagged tests only): queued with a short delay, never throws.
+    this.devRevSync?.aiReviewFinished(job.attemptId, 'failed');
   }
 
   private parseFeedbackResult(

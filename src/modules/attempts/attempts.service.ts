@@ -3,7 +3,9 @@ import {
   NotFoundException,
   BadRequestException,
   Logger,
+  Optional,
 } from "@nestjs/common";
+import { DevRevSyncQueue } from "../devrev-sync/devrev-sync.queue";
 import { InjectRepository } from "@nestjs/typeorm";
 import { Repository, In, Not, DataSource } from "typeorm";
 import { ConfigService } from "@nestjs/config";
@@ -80,6 +82,7 @@ export class AttemptsService {
     private readonly questionPoolService: QuestionPoolService,
     private readonly configService: ConfigService,
     private readonly aiFeedbackService: AiFeedbackService,
+    @Optional() private readonly devRevSync?: DevRevSyncQueue,
   ) {}
 
   async startAttempt(
@@ -1325,6 +1328,9 @@ export class AttemptsService {
       // Commit the transaction
       await queryRunner.commitTransaction();
 
+      // DevRev sync (flagged tests only): queued, debounced, never throws.
+      this.devRevSync?.answerSaved(attempt.userId, attempt.testId, test.syncToDevrev);
+
       return { message: "Answers submitted successfully" };
     } catch (error) {
       // Rollback the transaction on error
@@ -1760,6 +1766,8 @@ export class AttemptsService {
         );
       });
     }
+    // DevRev sync (flagged tests only): queued now, never throws.
+    this.devRevSync?.attemptSubmitted(savedAttempt.userId, savedAttempt.testId, test.syncToDevrev);
 
     // OPTIMIZATION: Make plugin event non-blocking (fire and forget)
     // This prevents blocking on plugin service, improving response time by 10-30%
@@ -1855,7 +1863,7 @@ export class AttemptsService {
     const lastName = userData.lastName ?? "";
     const submittedAt = attempt.submittedAt ?? new Date();
 
-    await axios.post(
+    const notifyResponse = await axios.post(
       `${notificationUrl.replace(/\/$/, "")}/notification/send`,
       {
         isQueue: false,
@@ -1872,11 +1880,30 @@ export class AttemptsService {
             year: "numeric",
           }),
           "{currentYear}": String(submittedAt.getFullYear()),
+          // Templates often use {programName}; for this email it is the assessment title.
+          // (The notification service rejects a send when a placeholder has no replacement.)
+          "{programName}": test.title,
         },
         email: { receipients: [email] },
       },
       { headers: { "Content-Type": "application/json" }, timeout: 10_000 },
     );
+
+    // The notification service answers 200 even when the email channel fails:
+    // the real outcome is in result.email.data / result.email.errors.
+    const emailResult = notifyResponse.data?.result?.email;
+    const emailErrors: any[] = emailResult?.errors ?? [];
+    if (emailErrors.length > 0 || !(emailResult?.data?.length > 0)) {
+      this.logger.error(
+        `Submission email NOT sent for attempt ${attempt.attemptId} (template ${test.submitEmailTemplateContext || "USER"}/${test.submitEmailTemplateKey})`,
+        {
+          userId: attempt.userId,
+          errors: emailErrors.map((e) => ({ error: e?.error, code: e?.code })),
+          result: emailErrors.length ? undefined : notifyResponse.data?.result,
+        },
+      );
+      return;
+    }
 
     this.logger.log(
       `Submission email sent for attempt ${attempt.attemptId} (template ${test.submitEmailTemplateKey})`,
@@ -2009,6 +2036,9 @@ export class AttemptsService {
     }
 
     const savedAttempt = await this.attemptRepository.save(attempt);
+
+    // DevRev sync (flagged tests only): queued now, never throws.
+    this.devRevSync?.reviewerScored(savedAttempt.userId, savedAttempt.testId, test.syncToDevrev);
 
     // Trigger plugin event
     await this.triggerPluginEvent(
@@ -3294,6 +3324,9 @@ export class AttemptsService {
 
     // Save attempt locally only after successful LMS update
     const savedAttempt = await this.attemptRepository.save(attempt);
+
+    // DevRev sync (flagged tests only): queued now, never throws.
+    this.devRevSync?.reviewerScored(savedAttempt.userId, savedAttempt.testId, test.syncToDevrev);
 
     return savedAttempt;
   }

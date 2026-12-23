@@ -258,6 +258,14 @@ export class Test {
   @ApiProperty({ required: false, description: 'Notification template context (e.g. USER)' })
   @Column({ type: 'varchar', length: 100, nullable: true })
   submitEmailTemplateContext: string | null;
+  @ApiProperty({
+    description:
+      'Sync learner submissions of this test to DevRev (alp_assignment / alp_assignment_response). ' +
+      'Each question can be excluded with its own syncToDevrev flag.',
+    default: false,
+  })
+  @Column({ type: 'boolean', default: false })
+  syncToDevrev: boolean;
 
   @CreateDateColumn({ type: 'timestamp with time zone' })
   createdAt: Date;
