@@ -46,13 +46,7 @@ import { TestSection } from "../tests/entities/test-section.entity";
 import { SectionStatus } from "../tests/dto/create-section.dto";
 import { QuestionStatus } from "../questions/entities/question.entity";
 import { getDateGranularity, isValidDateAnswer } from "@/common/utils/date-only.util";
-
-/**
- * Assessment context types that may send the "email on submission".
- * For now only RCT surveys; add a context type here (and in the admin
- * SubmitEmailSettings list) to enable it for other assessments.
- */
-const SUBMIT_EMAIL_CONTEXT_TYPES: string[] = ["RCT_SURVEY"];
+import { SubmitEmailHelper } from "./helpers/submit-email.helper";
 
 @Injectable()
 export class AttemptsService {
@@ -82,6 +76,7 @@ export class AttemptsService {
     private readonly questionPoolService: QuestionPoolService,
     private readonly configService: ConfigService,
     private readonly aiFeedbackService: AiFeedbackService,
+    private readonly submitEmailHelper: SubmitEmailHelper,
     @Optional() private readonly devRevSync?: DevRevSyncQueue,
   ) {}
 
@@ -1752,20 +1747,13 @@ export class AttemptsService {
     const savedAttempt = await this.attemptRepository.save(attempt);
 
     // Fire-and-forget: submission email when the assessment has it switched on
-    if (
-      isFirstSubmit &&
-      !isObserver &&
-      test.sendSubmitEmail &&
-      test.submitEmailTemplateKey &&
-      SUBMIT_EMAIL_CONTEXT_TYPES.includes(test.contextType ?? "")
-    ) {
-      this.sendSubmitEmail(test, savedAttempt, authContext).catch((error) => {
-        this.logger.error(
-          `Failed to send submission email for attempt ${savedAttempt.attemptId}`,
-          { attemptId: savedAttempt.attemptId, testId: test.testId, error: error?.message },
-        );
-      });
-    }
+    this.submitEmailHelper.notifyOnSubmit({
+      test,
+      attempt: savedAttempt,
+      authContext,
+      isFirstSubmit,
+      isObserver,
+    });
     // DevRev sync (flagged tests only): queued now, never throws.
     this.devRevSync?.attemptSubmitted(savedAttempt.userId, savedAttempt.testId, test.syncToDevrev);
 
@@ -1822,92 +1810,6 @@ export class AttemptsService {
       result: savedAttempt.result,
       totalMarks: test.totalMarks,
     };
-  }
-
-  /**
-   * Sends the assessment's chosen notification template to the learner after submit.
-   * Learner name/email come from the user service (same call as AI feedback);
-   * the email goes through the notification service's /notification/send.
-   * Needs USER_SERVICE_URL and NOTIFICATION_SERVICE_URL; skipped (with a warning) if either is missing.
-   */
-  private async sendSubmitEmail(
-    test: Test,
-    attempt: TestAttempt,
-    authContext: AuthContext,
-  ): Promise<void> {
-    const userServiceUrl = this.configService.get<string>("USER_SERVICE_URL", "");
-    const notificationUrl = this.configService.get<string>("NOTIFICATION_SERVICE_URL", "");
-    if (!userServiceUrl || !notificationUrl || !authContext.token) {
-      this.logger.warn(
-        `Submission email skipped for test ${test.testId}: USER_SERVICE_URL, NOTIFICATION_SERVICE_URL or token missing`,
-      );
-      return;
-    }
-
-    const userResponse = await axios.get(`${userServiceUrl}/read/${attempt.userId}`, {
-      headers: {
-        Authorization: authContext.token,
-        tenantid: authContext.tenantId,
-        organisationId: authContext.organisationId,
-      },
-      timeout: 5_000,
-    });
-    const userData = userResponse.data?.result?.userData ?? {};
-    const email: string | undefined = userData.email;
-    if (!email) {
-      this.logger.warn(`Submission email skipped: no email for user ${attempt.userId}`);
-      return;
-    }
-
-    const firstName = userData.firstName ?? "";
-    const lastName = userData.lastName ?? "";
-    const submittedAt = attempt.submittedAt ?? new Date();
-
-    const notifyResponse = await axios.post(
-      `${notificationUrl.replace(/\/$/, "")}/notification/send`,
-      {
-        isQueue: false,
-        context: test.submitEmailTemplateContext || "USER",
-        key: test.submitEmailTemplateKey,
-        replacements: {
-          "{username}": `${firstName} ${lastName}`.trim(),
-          "{firstName}": firstName,
-          "{lastName}": lastName,
-          "{testTitle}": test.title,
-          "{submittedDate}": submittedAt.toLocaleDateString("en-GB", {
-            day: "numeric",
-            month: "short",
-            year: "numeric",
-          }),
-          "{currentYear}": String(submittedAt.getFullYear()),
-          // Templates often use {programName}; for this email it is the assessment title.
-          // (The notification service rejects a send when a placeholder has no replacement.)
-          "{programName}": test.title,
-        },
-        email: { receipients: [email] },
-      },
-      { headers: { "Content-Type": "application/json" }, timeout: 10_000 },
-    );
-
-    // The notification service answers 200 even when the email channel fails:
-    // the real outcome is in result.email.data / result.email.errors.
-    const emailResult = notifyResponse.data?.result?.email;
-    const emailErrors: any[] = emailResult?.errors ?? [];
-    if (emailErrors.length > 0 || !(emailResult?.data?.length > 0)) {
-      this.logger.error(
-        `Submission email NOT sent for attempt ${attempt.attemptId} (template ${test.submitEmailTemplateContext || "USER"}/${test.submitEmailTemplateKey})`,
-        {
-          userId: attempt.userId,
-          errors: emailErrors.map((e) => ({ error: e?.error, code: e?.code })),
-          result: emailErrors.length ? undefined : notifyResponse.data?.result,
-        },
-      );
-      return;
-    }
-
-    this.logger.log(
-      `Submission email sent for attempt ${attempt.attemptId} (template ${test.submitEmailTemplateKey})`,
-    );
   }
 
   async reviewAttempt(
