@@ -128,7 +128,8 @@ export class SubmitEmailHelper {
     // the real outcome is in result.email.data / result.email.errors.
     const emailResult = notifyResponse.data?.result?.email;
     const emailErrors: any[] = emailResult?.errors ?? [];
-    if (emailErrors.length > 0 || !(emailResult?.data?.length > 0)) {
+    const sentCount: number = emailResult?.data?.length ?? 0;
+    if (emailErrors.length > 0 || sentCount <= 0) {
       this.logger.error(
         `Submission email NOT sent for attempt ${attempt.attemptId} (template ${test.submitEmailTemplateContext || "USER"}/${test.submitEmailTemplateKey})`,
         {
