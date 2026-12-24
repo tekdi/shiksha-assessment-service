@@ -4,6 +4,7 @@ import { ConfigModule } from '@nestjs/config';
 import { AttemptsController } from './attempts.controller';
 import { InternalUserResultController } from './internal-user-result.controller';
 import { AttemptsService } from './attempts.service';
+import { SubmitEmailHelper } from './helpers/submit-email.helper';
 import { TestAttempt } from '../tests/entities/test-attempt.entity';
 import { TestUserAnswer } from '../tests/entities/test-user-answer.entity';
 import { Test } from '../tests/entities/test.entity';
@@ -36,7 +37,7 @@ import { AiFeedbackModule } from '../ai-feedback/ai-feedback.module';
     AiFeedbackModule,
   ],
   controllers: [AttemptsController, InternalUserResultController],
-  providers: [AttemptsService],
+  providers: [AttemptsService, SubmitEmailHelper],
   exports: [AttemptsService],
 })
 export class AttemptsModule {} 

@@ -46,6 +46,7 @@ import { TestSection } from "../tests/entities/test-section.entity";
 import { SectionStatus } from "../tests/dto/create-section.dto";
 import { QuestionStatus } from "../questions/entities/question.entity";
 import { getDateGranularity, isValidDateAnswer } from "@/common/utils/date-only.util";
+import { SubmitEmailHelper } from "./helpers/submit-email.helper";
 
 @Injectable()
 export class AttemptsService {
@@ -75,6 +76,7 @@ export class AttemptsService {
     private readonly questionPoolService: QuestionPoolService,
     private readonly configService: ConfigService,
     private readonly aiFeedbackService: AiFeedbackService,
+    private readonly submitEmailHelper: SubmitEmailHelper,
     @Optional() private readonly devRevSync?: DevRevSyncQueue,
   ) {}
 
@@ -1734,6 +1736,9 @@ export class AttemptsService {
       }
     }
 
+    // Remember whether this is the first submit (resubmits must not re-send the email)
+    const isFirstSubmit = attempt.status !== AttemptStatus.SUBMITTED;
+
     // Update attempt status
     attempt.status = AttemptStatus.SUBMITTED;
     attempt.submittedAt = new Date();
@@ -1741,6 +1746,14 @@ export class AttemptsService {
 
     const savedAttempt = await this.attemptRepository.save(attempt);
 
+    // Fire-and-forget: submission email when the assessment has it switched on
+    this.submitEmailHelper.notifyOnSubmit({
+      test,
+      attempt: savedAttempt,
+      authContext,
+      isFirstSubmit,
+      isObserver,
+    });
     // DevRev sync (flagged tests only): queued now, never throws.
     this.devRevSync?.attemptSubmitted(savedAttempt.userId, savedAttempt.testId, test.syncToDevrev);
 

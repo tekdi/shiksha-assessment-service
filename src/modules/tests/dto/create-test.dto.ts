@@ -198,6 +198,20 @@ export class CreateTestDto {
   @IsString()
   aiAgentId?: string;
 
+  @ApiPropertyOptional({ description: 'Send an email to the learner when they submit this assessment for the first time', default: false })
+  @IsOptional()
+  @IsBoolean()
+  sendSubmitEmail?: boolean;
+
+  @ApiPropertyOptional({ description: 'Notification template key for the submission email (required when sendSubmitEmail is true)' })
+  @IsOptional()
+  @IsString()
+  submitEmailTemplateKey?: string | null;
+
+  @ApiPropertyOptional({ description: 'Notification template context for the submission email', default: 'USER' })
+  @IsOptional()
+  @IsString()
+  submitEmailTemplateContext?: string | null;
   @ApiPropertyOptional({
     description:
       'Sync learner submissions of this test to DevRev. Questions can be excluded with their own syncToDevrev flag.',

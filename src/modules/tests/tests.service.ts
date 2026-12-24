@@ -339,6 +339,8 @@ export class TestsService {
       }
     }
 
+    this.normaliseSubmitEmailSettings(createTestDto);
+
     const test = this.testRepository.create({
       ...createTestDto,
       tenantId: authContext.tenantId,
@@ -502,6 +504,28 @@ export class TestsService {
     return test;
   }
 
+  /**
+   * Submission email: a template key is required when the switch is on,
+   * and the context defaults to USER (the notification service needs both).
+   */
+  private normaliseSubmitEmailSettings(target: {
+    sendSubmitEmail?: boolean;
+    submitEmailTemplateKey?: string | null;
+    submitEmailTemplateContext?: string | null;
+  }): void {
+    if (typeof target.submitEmailTemplateKey === 'string') {
+      target.submitEmailTemplateKey = target.submitEmailTemplateKey.trim() || null;
+    }
+    if (target.sendSubmitEmail && !target.submitEmailTemplateKey) {
+      throw new BadRequestException(
+        'submitEmailTemplateKey is required when sendSubmitEmail is true',
+      );
+    }
+    if (target.submitEmailTemplateKey && !target.submitEmailTemplateContext) {
+      target.submitEmailTemplateContext = 'USER';
+    }
+  }
+
   async update(id: string, updateTestDto: UpdateTestDto, authContext: AuthContext): Promise<Test> {
     const test = await this.findOne(id, authContext);
     const wasSyncedToDevrev = test.syncToDevrev === true;
@@ -510,6 +534,7 @@ export class TestsService {
       ...updateTestDto,
       updatedBy: authContext.userId,
     });
+    this.normaliseSubmitEmailSettings(test);
 
     const updatedTest = await this.testRepository.save(test);
 
